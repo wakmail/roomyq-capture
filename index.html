@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101515">
+  <title>RoomyQ Phone Capture</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: ui-rounded, system-ui, sans-serif;
+      background: #101515;
+      color: #edf5f4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: max(24px, env(safe-area-inset-top)) 20px max(28px, env(safe-area-inset-bottom));
+      background: radial-gradient(circle at top, #1a2928 0, #101515 52%);
+    }
+    main { width: min(100%, 440px); }
+    .mark {
+      width: 52px;
+      height: 52px;
+      display: grid;
+      place-items: center;
+      border-radius: 16px;
+      background: #5cccc7;
+      color: #0c1313;
+      font-size: 27px;
+      margin-bottom: 22px;
+    }
+    h1 { font-size: 30px; margin: 0 0 8px; letter-spacing: -0.7px; }
+    .intro { color: #aebcba; line-height: 1.45; margin: 0 0 24px; }
+    .card {
+      padding: 20px;
+      border: 1px solid #2d3a39;
+      border-radius: 18px;
+      background: rgba(24, 33, 33, 0.92);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.25);
+    }
+    .step { display: flex; gap: 12px; margin-bottom: 14px; color: #cdd8d7; line-height: 1.35; }
+    .number {
+      flex: 0 0 26px;
+      height: 26px;
+      display: grid;
+      place-items: center;
+      border-radius: 50%;
+      background: #263b39;
+      color: #70d7d2;
+      font-weight: 700;
+      font-size: 13px;
+    }
+    button {
+      width: 100%;
+      border: 0;
+      border-radius: 13px;
+      padding: 15px 18px;
+      margin-top: 8px;
+      background: #5cccc7;
+      color: #0c1313;
+      font: inherit;
+      font-weight: 750;
+      font-size: 16px;
+    }
+    button.secondary { background: #2b3b3a; color: #e8f0ef; }
+    button:disabled { opacity: 0.42; }
+    #meter {
+      height: 8px;
+      margin: 18px 0 10px;
+      border-radius: 99px;
+      overflow: hidden;
+      background: #0c1111;
+    }
+    #meterFill { width: 0; height: 100%; background: #5cccc7; transition: width 80ms linear; }
+    #status { margin: 10px 0 0; color: #aebcba; min-height: 42px; line-height: 1.4; }
+    #details { margin-top: 8px; color: #758381; font-size: 12px; line-height: 1.45; }
+    .privacy { margin: 18px 4px 0; color: #71807e; font-size: 12px; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="mark">◉</div>
+    <h1>RoomyQ Phone Capture</h1>
+    <p class="intro">Use the iPhone microphone directly so RoomyQ can compare it with Apple Wide Spectrum.</p>
+
+    <section class="card">
+      <div class="step"><span class="number">1</span><span>Keep this iPhone in exactly the same position as the Wide Spectrum measurement.</span></div>
+      <div class="step"><span class="number">2</span><span>Aim the bottom microphone edge toward the speaker and tap Start Recording.</span></div>
+      <div class="step"><span class="number">3</span><span>Immediately press Play Sweep in RoomyQ on the Mac.</span></div>
+
+      <button id="recordButton">Start Recording</button>
+      <button id="shareButton" class="secondary" hidden>Share Recording to Mac</button>
+      <div id="meter"><div id="meterFill"></div></div>
+      <p id="status">Ready for a 12 second raw recording.</p>
+      <div id="details"></div>
+    </section>
+    <p class="privacy">Audio stays on this iPhone until you choose where to share it.</p>
+  </main>
+
+  <script>
+    const recordButton = document.querySelector("#recordButton");
+    const shareButton = document.querySelector("#shareButton");
+    const statusElement = document.querySelector("#status");
+    const detailsElement = document.querySelector("#details");
+    const meterFill = document.querySelector("#meterFill");
+
+    let stream;
+    let context;
+    let source;
+    let captureNode;
+    let silenceNode;
+    let chunks = [];
+    let recordingFile;
+    let stopTimer;
+    let meterTimer;
+    let startedAt = 0;
+
+    const workletCode = `
+      class RoomyQCaptureProcessor extends AudioWorkletProcessor {
+        process(inputs) {
+          const channel = inputs[0] && inputs[0][0];
+          if (channel && channel.length) {
+            const copy = channel.slice();
+            this.port.postMessage(copy.buffer, [copy.buffer]);
+          }
+          return true;
+        }
+      }
+      registerProcessor("roomyq-capture", RoomyQCaptureProcessor);
+    `;
+
+    recordButton.addEventListener("click", () => {
+      if (stream) {
+        stopRecording();
+      } else {
+        startRecording();
+      }
+    });
+
+    shareButton.addEventListener("click", async () => {
+      if (!recordingFile) return;
+      if (navigator.canShare && navigator.canShare({ files: [recordingFile] })) {
+        try {
+          await navigator.share({
+            title: "RoomyQ phone recording",
+            files: [recordingFile]
+          });
+          return;
+        } catch (error) {
+          if (error.name === "AbortError") return;
+        }
+      }
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(recordingFile);
+      link.download = recordingFile.name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    });
+
+    async function startRecording() {
+      if (!window.isSecureContext || !navigator.mediaDevices) {
+        statusElement.textContent = "Microphone capture requires an HTTPS page in Safari.";
+        return;
+      }
+
+      recordButton.disabled = true;
+      shareButton.hidden = true;
+      recordingFile = undefined;
+      chunks = [];
+      statusElement.textContent = "Requesting microphone permission…";
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: {
+            channelCount: { ideal: 1 },
+            autoGainControl: false,
+            echoCancellation: false,
+            noiseSuppression: false
+          }
+        });
+
+        context = new AudioContext({ latencyHint: "interactive" });
+        const workletBlob = new Blob([workletCode], { type: "text/javascript" });
+        const workletURL = URL.createObjectURL(workletBlob);
+        await context.audioWorklet.addModule(workletURL);
+        URL.revokeObjectURL(workletURL);
+        await context.resume();
+
+        source = context.createMediaStreamSource(stream);
+        captureNode = new AudioWorkletNode(context, "roomyq-capture");
+        silenceNode = context.createGain();
+        silenceNode.gain.value = 0;
+        captureNode.port.onmessage = event => chunks.push(new Float32Array(event.data));
+        source.connect(captureNode);
+        captureNode.connect(silenceNode);
+        silenceNode.connect(context.destination);
+
+        const settings = stream.getAudioTracks()[0].getSettings();
+        detailsElement.textContent = describeSettings(settings, context.sampleRate);
+        startedAt = performance.now();
+        recordButton.disabled = false;
+        recordButton.textContent = "Stop Recording";
+        statusElement.textContent = "Recording now. Press Play Sweep on the Mac.";
+        stopTimer = setTimeout(stopRecording, 12_000);
+        meterTimer = setInterval(updateProgress, 80);
+      } catch (error) {
+        cleanupAudio();
+        recordButton.disabled = false;
+        recordButton.textContent = "Try Again";
+        statusElement.textContent = `Could not start the microphone: ${error.message}`;
+      }
+    }
+
+    async function stopRecording() {
+      if (!stream) return;
+      clearTimeout(stopTimer);
+      clearInterval(meterTimer);
+      const sampleRate = context.sampleRate;
+      cleanupAudio();
+
+      const sampleCount = chunks.reduce((total, chunk) => total + chunk.length, 0);
+      const samples = new Float32Array(sampleCount);
+      let offset = 0;
+      for (const chunk of chunks) {
+        samples.set(chunk, offset);
+        offset += chunk.length;
+      }
+      chunks = [];
+
+      if (!sampleCount) {
+        statusElement.textContent = "No microphone samples were recorded. Please try again.";
+        recordButton.textContent = "Try Again";
+        return;
+      }
+
+      const wav = encodeFloatWAV(samples, sampleRate);
+      const stamp = new Date().toISOString().replaceAll(":", "").replaceAll(".", "");
+      recordingFile = new File(
+        [wav],
+        `RoomyQ_iPhone_${sampleRate}Hz_${stamp}.wav`,
+        { type: "audio/wav" }
+      );
+      meterFill.style.width = "100%";
+      recordButton.textContent = "Record Again";
+      shareButton.hidden = false;
+      statusElement.textContent = `Captured ${(sampleCount / sampleRate).toFixed(1)} seconds at ${sampleRate} Hz.`;
+    }
+
+    function cleanupAudio() {
+      clearTimeout(stopTimer);
+      clearInterval(meterTimer);
+      source?.disconnect();
+      captureNode?.disconnect();
+      silenceNode?.disconnect();
+      stream?.getTracks().forEach(track => track.stop());
+      context?.close();
+      stream = undefined;
+      source = undefined;
+      captureNode = undefined;
+      silenceNode = undefined;
+    }
+
+    function updateProgress() {
+      const elapsed = Math.min(12, (performance.now() - startedAt) / 1000);
+      meterFill.style.width = `${elapsed / 12 * 100}%`;
+      statusElement.textContent = `Recording ${elapsed.toFixed(1)} of 12 seconds. Press Play Sweep on the Mac.`;
+    }
+
+    function describeSettings(settings, contextRate) {
+      const values = [
+        `Capture ${settings.sampleRate || contextRate} Hz`,
+        `AGC ${flag(settings.autoGainControl)}`,
+        `noise reduction ${flag(settings.noiseSuppression)}`,
+        `echo cancellation ${flag(settings.echoCancellation)}`
+      ];
+      return values.join("  •  ");
+    }
+
+    function flag(value) {
+      if (value === false) return "off";
+      if (value === true) return "on";
+      return "not reported";
+    }
+
+    function encodeFloatWAV(samples, sampleRate) {
+      const buffer = new ArrayBuffer(44 + samples.length * 4);
+      const view = new DataView(buffer);
+      writeText(view, 0, "RIFF");
+      view.setUint32(4, 36 + samples.length * 4, true);
+      writeText(view, 8, "WAVE");
+      writeText(view, 12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 3, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 4, true);
+      view.setUint16(32, 4, true);
+      view.setUint16(34, 32, true);
+      writeText(view, 36, "data");
+      view.setUint32(40, samples.length * 4, true);
+      for (let index = 0; index < samples.length; index++) {
+        view.setFloat32(44 + index * 4, samples[index], true);
+      }
+      return buffer;
+    }
+
+    function writeText(view, offset, text) {
+      for (let index = 0; index < text.length; index++) {
+        view.setUint8(offset + index, text.charCodeAt(index));
+      }
+    }
+  </script>
+</body>
+</html>
